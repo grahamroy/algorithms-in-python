@@ -170,7 +170,7 @@ clear explanations and Python implementations.
 | 2 | Object Detection (YOLO / R-CNN family) | ✅ |
 | 3 | Semantic Segmentation (U-Net) | ✅ |
 | 4 | Generative Vision (StyleGAN / Stable Diffusion) | ✅ |
-| 5 | Spiking Neural Networks | ⬜ |
+| 5 | Spiking Neural Networks | ✅ |
 
 ### 15 — Large-Scale & Production
 | # | Algorithm | Status |
