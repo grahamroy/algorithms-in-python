@@ -175,7 +175,7 @@ clear explanations and Python implementations.
 ### 15 — Large-Scale & Production
 | # | Algorithm | Status |
 |---|-----------|--------|
-| 1 | MapReduce | ⬜ |
+| 1 | MapReduce | ✅ |
 | 2 | Distributed Training | ⬜ |
 | 3 | Federated Learning | ⬜ |
 | 4 | Graph Processing Algorithms | ⬜ |

@@ -1,0 +1,86 @@
+<p>![[HEADER]]</p>
+<p>The last section asked what a model computes. This one asks what it costs to run one, and MapReduce is where that question starts — because it is the clearest case of an abstraction that makes parallelism trivial to <em>write</em> and makes its price invisible.</p>
+<p>The model is genuinely elegant. You supply <code>map()</code>, which turns a record into key-value pairs, and <code>reduce()</code>, which turns all the values for one key into an answer. That is the whole interface. Nothing in either function mentions a machine, a disk, or a network, and the framework takes care of running them on a thousand computers.</p>
+<p>What the framework takes care of is the <strong>shuffle</strong>: moving every intermediate record to whichever machine owns its key. That is the part you did not write, cannot see in your code, and will spend most of your runtime on.</p>
+<p>This article implements MapReduce honestly, checks it against a plain sequential pass, and then measures the three things the interface does not show you. Everything comes from one ~550-line NumPy script. It runs in a few seconds.</p>
+<p>A word on the cost model first, because everything rests on it. A reducer&rsquo;s <strong>load</strong> is the number of records it receives; the job&rsquo;s <strong>makespan</strong> is the largest load; <strong>speedup</strong> is total work over makespan. That ignores startup, disk, and bandwidth, and it assumes perfect overlap and free communication — it is deliberately generous to the framework. The ceilings below hold anyway, which is the point of picking a model that flatters the system.</p>
+<hr />
+<h2>First, is it right?</h2>
+<p>None of the measurements mean anything if the implementation is wrong, so the script checks itself against an oracle: the same word count computed by a single sequential pass with no parallelism at all.</p>
+<p>Five configurations — one split and one reducer, up to 2,000 splits and 64 reducers, with and without pre-aggregation — all return the sequential answer <strong>exactly</strong>. Not approximately, not up to floating point: the same dictionary.</p>
+<p>That matters more than it sounds. Every surprising number below is a property of the data and the schedule, not a bug.</p>
+<hr />
+<h2>The stage: skew as a dial</h2>
+<p>The corpus is synthetic, with word frequencies following a Zipf law whose exponent <code>s</code> is an input. At <code>s=0</code> every word is equally likely. Around <code>s=1</code> the distribution looks roughly like natural language. Higher, and almost everything is one word.</p>
+<p>That makes skew an independent variable rather than a property of whichever dataset came to hand.</p>
+<p>![[STAGE TABLE]]</p>
+<p>At the top of that range a single key carries nearly two fifths of all the work. Real key distributions look like this. Users, URLs, product IDs, error codes — all of them have a head.</p>
+<hr />
+<h2>The shuffle is the input, not a summary of it</h2>
+<p>Here is the first hidden cost. Without pre-aggregation, every single word occurrence crosses the network: 120,000 records in, 120,000 records shuffled. The mapper emits <code>(word, 1)</code> and the framework dutifully ships all of it.</p>
+<p>A <strong>combiner</strong> — the reducer run locally on each split before anything moves — folds each key once per split first.</p>
+<p>![[SKEW TABLE]]</p>
+<p>At <code>s=1.5</code> the combiner cuts the shuffle to <strong>0.0466</strong> of its original size. And the more skewed the data, the more it saves, for a reason worth stating: a hot key is exactly the one that collapses hardest. Ten thousand copies of <code>(word_0, 1)</code> become a single <code>(word_0, 10000)</code>.</p>
+<hr />
+<h2>The job ends when the slowest reducer does</h2>
+<p>Now the cost that actually bites. Look at the speedup columns in that table, or at the three panels in the header.</p>
+<p>Same code. Same cluster of 16. Same 120,000 records. The only thing that changes is how evenly the keys are spread — and the parallelism falls from <strong>15.72</strong> to <strong>2.50</strong>.</p>
+<p>![[SKEW]]</p>
+<p>Nothing went wrong. No machine failed, no code changed. One reducer simply got the hot key and everyone else finished early and waited.</p>
+<p>And then the combiner hands it all back: above <strong>15.10</strong> at every skew. That is worth being precise about, because it is not the obvious reading. Pre-aggregation does not reduce the skew <em>in the data</em> — word 0 is still 38% of occurrences. It collapses each key to one record per split, so a reducer&rsquo;s load stops tracking how <strong>often</strong> keys occur and starts tracking how <strong>many</strong> there are. The skew stays in the data and leaves the shuffle.</p>
+<p>So a combiner is not a bandwidth optimisation that also helps with stragglers. On skewed data, dealing with the straggler is the larger half of what it does.</p>
+<hr />
+<h2>The ceiling a cluster cannot raise</h2>
+<p>Which raises the obvious question: what if you cannot use one?</p>
+<p>Plenty of reduces are not associative. A median needs every value at once. So does an exact distinct count, or a top-k by some global criterion. For those, pre-aggregation is unavailable and a key cannot be split across machines.</p>
+<p>So let us be as generous as possible to the alternative. Give the scheduler the exact size of every key <em>before the job starts</em> — which is the thing you ran the job to find out — and let it assign keys by longest-processing-time first, which is provably within 4/3 of optimal.</p>
+<p>![[CEILING TABLE]]</p>
+<p>![[CEILING]]</p>
+<p>Eight reducers: <strong>4.12</strong>. Two hundred and fifty-six reducers: <strong>4.12</strong>. The same number, to four decimals, with thirty-two times the hardware.</p>
+<p>The reason is arithmetic rather than engineering. At this skew the hottest key is <strong>0.2429</strong> of all records. One key cannot be split, so some machine must process all of it, so the job cannot finish faster than that machine does — and 1/0.2429 is 4.1176. No partitioner beats it. No cluster beats it. It is a property of the data.</p>
+<p>The practical lesson is sharper than &ldquo;skew is bad&rdquo;. It is that <strong>the hottest key tells you how many machines are worth buying</strong>, and the answer is often far fewer than you have. Past about eight, every additional reducer in that figure is idle by the time the job ends.</p>
+<p>One partitioner deserves singling out. Range partitioning — contiguous key ranges, what a sorted partitioner produces — manages <strong>1.58</strong> at 256 reducers. It balances the <em>number</em> of keys per worker, and it is their <em>frequencies</em> that matter.</p>
+<hr />
+<h2>What a combiner costs in correctness</h2>
+<p>So the combiner is the hero of this article. Here is the bill.</p>
+<p>A combiner is only safe when folding partial results gives the same answer as folding everything at once. Sums are. Averages are not: average the averages of unequal groups, and you weight each group equally regardless of size.</p>
+<p>![[COMBINER TABLE]]</p>
+<p>The naive version is wrong on <strong>3,386 of 4,912 keys</strong> — 69% of them — by up to <strong>0.4504</strong> in relative terms. Nothing in the job reports this. The code runs, the output is a plausible-looking number per key, and roughly seven in ten of them are wrong.</p>
+<p>The repair is to change what the mapper emits. Instead of a mean, emit <code>(sum, count)</code>; combine by adding both; divide at the very end. That fold <em>is</em> associative, and it is exact to machine precision — while moving <strong>exactly the same 22,096 records</strong>.</p>
+<p>That last detail is the one I would keep. The bandwidth saving never depended on being wrong. Both versions compress identically; one of them just happens to compute the wrong thing, and the framework has no way to tell you.</p>
+<p>I should be honest that my first attempt at this measurement reported zero errors and I nearly believed it. The value being averaged depended only on the key, so every occurrence of a key carried the same number — and a mean of means is trivially correct in that case. The bug only appears when values vary <em>within</em> a key, which is the only situation where grouping matters at all.</p>
+<hr />
+<h2>What it costs</h2>
+<p>![[BIG-O TABLE]]</p>
+<hr />
+<h2>What this does and does not show</h2>
+<p>The cost model counts records and nothing else. Real jobs care about bytes, serialisation, disk spills, network topology, stragglers caused by slow machines rather than large keys, speculative execution, and failure recovery — none of which appear here. A real MapReduce has had twenty years of engineering poured into exactly those.</p>
+<p>The corpus is synthetic, and Zipf is a convenient idealisation of real frequency distributions rather than a description of any particular one.</p>
+<p>But the model&rsquo;s generosity cuts the right way. It assumes free communication and perfect overlap, and the ceiling appears anyway — because it is a statement about one key being indivisible, which no amount of engineering changes. A real system can only do worse than this bound, never better.</p>
+<hr />
+<h2>What comes next</h2>
+<p>Part 2, <strong>Distributed Training</strong>, takes the same question to gradient descent. MapReduce&rsquo;s shuffle moves intermediate records once per job; distributed training moves the entire model, every step, between machines that must then agree on what the parameters are. The hot key becomes the synchronisation barrier, and &ldquo;how many machines are worth buying&rdquo; becomes a question you can answer with arithmetic again.</p>
+<hr />
+<h2>The complete code</h2>
+<p>The full script is on GitHub — grab it and run it:</p>
+<p><a href="https://github.com/grahamroy/algorithms-in-python/blob/main/15-large-scale-and-production/01-mapreduce/mapreduce.py"><strong>mapreduce.py</strong></a></p>
+<p>Run it with:</p>
+<pre><code class="language-bash">pip install numpy
+python mapreduce.py
+</code></pre>
+<p>It needs only <code>numpy</code> and runs in a few seconds.
+Everything is from scratch: map, combine, partition, shuffle and
+reduce; three partitioners including a longest-processing-time
+scheduler that is given information no real system has; an exact
+sequential oracle that every configuration is checked against; and
+an associativity test that shows a combiner silently corrupting an
+average. The headline insight worth pinning to the wall: <strong>skew
+alone takes sixteen machines from 15.72x speedup down to 2.50x
+without a line of code changing, a combiner hands all of it back by
+removing the data&rsquo;s skew from the shuffle rather than from the
+data — and where no combiner exists, the commonest key is
+0.2429 of the records and therefore bounds the job at 4.12x, which
+an optimal schedule reaches with eight reducers and does not beat
+with two hundred and fifty-six</strong>.</p>
+<hr />
+<p><em>This is Part 1 of the Large-Scale &amp; Production track in the Algorithms in Python series. The companion script <code>mapreduce.py</code> is in the <a href="https://github.com/grahamroy/algorithms-in-python">series repository</a>. It follows the Computer Vision track, which ran from <a href="https://medium.com/@grahamjroy/image-classification-what-a-prior-is-worth-a00de66cfa5e">image classification</a> through to <a href="https://medium.com/@grahamjroy/spiking-neural-networks-training-with-a-gradient-that-does-not-exist-16a6df68c0af">spiking neural networks</a>. Part 2 will look at Distributed Training.</em></p>
